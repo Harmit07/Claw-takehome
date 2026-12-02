@@ -21,7 +21,7 @@ template.yaml    # AWS SAM template (Lambda + HTTP API Gateway + Secrets IAM)
 scripts/
   package_lambda.sh  # Builds dist/lambda.zip (Linux x86_64 Python 3.12 wheels)
 tests/           # Unit tests (mocked HTTP, zero live TMview calls)
-WRITEUP.md       # <= 1.5-page submission write-up draft
+WRITEUP.md       # Technical write-up (endpoint discovery, proxy, deployment)
 ```
 
 ---
@@ -117,17 +117,19 @@ sam deploy --guided \
 
 ---
 
-## Step 4: Verify Live AWS URLs Before Submitting
+## Live Endpoints
+
+- Health: `https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com/health`
+- Search: `https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com/search?q=nike&page=1`
 
 ```bash
-export API_URL="https://<your-api-id>.execute-api.<region>.amazonaws.com"
+export API_URL="https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com"
 curl -s "$API_URL/health"
 curl -s "$API_URL/health"
 curl -s "$API_URL/search?q=nike&page=1"
 curl -s "$API_URL/search?q=nike&page=2"
 ```
 
-Confirm that:
-- `egress_ip` is your **proxy IP** (not an AWS datacenter IP) and rotates across calls.
-- Both `/search` and `/health` return the exact JSON keys required in the brief.
-- Update the `[FILL IN AFTER DEPLOY]` placeholders in [WRITEUP.md](./WRITEUP.md) before emailing.
+Expected behavior:
+- `egress_ip` returns a rotating external proxy IP (not an AWS datacenter IP).
+- `/search` returns live TMview trademark records matching the required schema with pagination.

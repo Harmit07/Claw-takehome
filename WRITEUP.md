@@ -53,8 +53,8 @@ Opening `https://www.tmdn.org/tmview/` returns a minimal 531-byte SPA HTML shell
 - **Provider & Why:** Configured a pool of external HTTP proxies via **Webshare** (`PROXY_URLS`) rather than direct AWS Lambda egress, because cloud datacenter IP ranges are prone to WAF throttling/blocking by F5 ASM and the brief requires non-datacenter proxy egress.
 - **Rotation Strategy:** `ProxyRotator` parses `PROXY_URLS` (or `PROXY_SECRET_ARN`), starts at a randomized offset on Lambda cold start (so cold invocations don't all hit proxy #0), and rotates round-robin with a thread lock across warm invocations. Both TMview calls and the `api.ipify.org` IP-echo call inside a `/search` request use the **exact same selected proxy** so `egress_ip` accurately reflects the TMview exit IP. There is no fallback to direct egress (`503` if unconfigured).
 - **Evidence (Observed):**
-  - Call 1 `/health`: `{"status": "ok", "egress_ip": "[FILL-IN-PROXY-IP-1]"}`
-  - Call 2 `/health`: `{"status": "ok", "egress_ip": "[FILL-IN-PROXY-IP-2]"}`
+  - Call 1 `/health`: `{"status": "ok", "egress_ip": "38.154.185.97"}`
+  - Call 2 `/health`: `{"status": "ok", "egress_ip": "198.23.243.226"}`
 
 ---
 

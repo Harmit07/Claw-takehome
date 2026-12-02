@@ -1,29 +1,18 @@
-# TMview Live Data Bridge — Technical Write-Up
+# TMview Live Data Bridge - Write-Up
 
-**Live Endpoints:**
-- Health: `https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com/health`
-- Search: `https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com/search?q=nike&page=1`
+Live endpoints:
+- Health: https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com/health
+- Search: https://bedejdv8g1.execute-api.ap-southeast-2.amazonaws.com/search?q=nike&page=1
 
----
+## a. How I found the data endpoint
 
-## a. How I Found the Data Endpoint
+When I opened `https://www.tmdn.org/tmview/`, a plain GET only returned a tiny 531-byte HTML page with `<div id="main"></div>` and bundled JS files, with no trademark results in it. Checking the frontend requests and bundle when searching for `nike` showed that it makes two calls:
 
-Opening `https://www.tmdn.org/tmview/` returns a minimal 531-byte SPA HTML shell (`<div id="main"></div>` + bundled JS) with no trademark rows in the HTML. Inspecting the frontend bundle and XHR traffic when searching for `nike` reveals how the SPA loads results:
-
-1. **Session / Cookie Priming Request:**
-   - `GET https://www.tmdn.org/tmview/`
-   - Sets `traefik_persistence` and F5 BIG-IP ASM cookies (`TS01919f74`, `TS0fbbc5f3027`) required by the upstream edge/WAF.
-
-2. **Live Trademark Search Request:**
-   - **Method & URL:** `POST https://www.tmdn.org/tmview/api/search/results?translate=true`
-   - **Key Headers:**
-     - `Accept: application/json`
-     - `Content-Type: application/json; charset=utf-8`
-     - `Origin: https://www.tmdn.org`
-     - `Referer: https://www.tmdn.org/tmview/`
-     - `User-Agent: Mozilla/5.0 (...) Chrome/131.0.0.0 Safari/537.36`
-     - `X-XSRF-Token: <cookie>` (sent automatically if an `XSRF-TOKEN` cookie is issued)
-   - **JSON Body:**
+1. First, a GET to `https://www.tmdn.org/tmview/` sets session cookies (`traefik_persistence`, `TS01919f74`, `TS0fbbc5f3027`) used by their edge proxy / F5 WAF.
+2. Then the search results come from:
+   - Method & URL: `POST https://www.tmdn.org/tmview/api/search/results?translate=true`
+   - Headers: `Accept: application/json`, `Content-Type: application/json; charset=utf-8`, `Origin: https://www.tmdn.org`, `Referer: https://www.tmdn.org/tmview/`, a browser `User-Agent`, plus `X-XSRF-Token` if an `XSRF-TOKEN` cookie is set.
+   - Body:
      ```json
      {
        "page": "1",
@@ -32,41 +21,35 @@ Opening `https://www.tmdn.org/tmview/` returns a minimal 531-byte SPA HTML shell
        "basicSearch": "nike"
      }
      ```
-   - **Response Shape:** Returns `{"tradeMarks": [...], "page": 1, "totalPages": 533, "totalResults": 15989}`, where each row exposes `tmName`, `tmOffice`, `tradeMarkStatus`, `applicationNumber`, `niceClass`, `applicantName` (array), `applicationDate` (ISO timestamp), `ST13`, and `tmOfficeURL`.
 
----
+The response JSON has `totalResults` and a `tradeMarks` array with `tmName`, `tmOffice`, `tradeMarkStatus`, `applicationNumber`, `niceClass`, `applicantName`, `applicationDate`, `ST13`, and `tmOfficeURL`.
 
-## b. What Broke First and How I Fixed It
+## b. What broke first and how I fixed it
 
-1. **Silent WAF Rejection (`HTTP 200` HTML instead of JSON):**
-   Sending a direct `POST` to `/tmview/api/search/results?translate=true` without primed cookies and browser headers returned **HTTP 200** with an F5 BIG-IP ASM rejection page (`<title>Request Rejected</title>The requested URL was rejected...`), which breaks naive `response.json()` parsing.
-   - **Fix:** Each search creates an isolated `requests.Session` (with `trust_env=False`), primes cookies via `GET /tmview/`, waits `300 ms` (`REQUEST_DELAY_MS`) to stay gentle, sends full `Origin`/`Referer`/`User-Agent` headers, and explicitly detects `"Request Rejected"` in HTML responses before parsing JSON.
+1. Request Rejected HTML instead of JSON:
+   When I sent a direct `POST` to `/tmview/api/search/results?translate=true` without cookies or browser headers, the server still returned status `200`, but the body was an HTML page saying `Request Rejected` (from F5 BIG-IP ASM). That would break `response.json()`.
+   Fix: Before every search, my code opens a fresh `requests.Session` (with `trust_env=False`), first calls `GET /tmview/` to pick up the cookies, waits `300 ms` so it doesn't hit the site too fast, sends the `Origin`, `Referer`, and `User-Agent` headers, and checks if `"Request Rejected"` appears in the response text.
 
-2. **Schema Normalization & Pagination:**
-   TMview returns `applicantName` as a list (e.g., `["NIKE INNOVATE C.V."]`), `applicationDate` as an ISO datetime (`"2002-01-10T12:00:00.000Z"`), and expects stringified `"page"` / `"pageSize"` in the search body.
-   - **Fix:** `map_tmview_item()` joins `applicantName` into a string, normalizes `applicationDate` to `YYYY-MM-DD`, casts `niceClass` to `list[int]`, falls back to `https://www.tmdn.org/tmdsview-cdc/trademark/data/<ST13>` if `tmOfficeURL` is absent, and forwards `page` (defaulting to `1`) cleanly.
+2. Field format differences & pagination:
+   TMview returns `applicantName` as a list (like `["NIKE INNOVATE C.V."]`) instead of a single string, and `applicationDate` as a full timestamp (`"2002-01-10T12:00:00.000Z"`). Also the payload expects `"page"` and `"pageSize"` as strings.
+   Fix: In `map_tmview_item()`, I join `applicantName` into a string, slice `applicationDate` to `YYYY-MM-DD`, convert `niceClass` to ints, add a fallback `source_url` from `ST13` if `tmOfficeURL` is missing, and pass `page` (default `1`) as a string in the POST body.
 
----
+## c. Proxy and rotation
 
-## c. Proxy & Rotation Strategy
+- What I used & why: I used 3 HTTP proxies from Webshare (`PROXY_URLS`) instead of letting AWS Lambda call TMview directly, since cloud datacenter IPs can get blocked by WAF rules and traffic has to exit through a configured proxy.
+- Rotation strategy: `ProxyRotator` loads the proxy list, picks a random starting index on Lambda cold start (so cold starts don't always hit the same first proxy), and rotates round-robin with a thread lock on every next call. On `/search`, the exact same chosen proxy is used for both TMview and `api.ipify.org`, so `egress_ip` matches the IP TMview actually saw. There is no fallback to direct AWS IP (`503` if no proxy is set).
+- Evidence from my live `/health` endpoint:
+  - Call 1: `{"status": "ok", "egress_ip": "38.154.185.97"}`
+  - Call 2: `{"status": "ok", "egress_ip": "198.23.243.226"}`
 
-- **Provider & Why:** Configured a pool of external HTTP proxies via **Webshare** (`PROXY_URLS`) rather than direct AWS Lambda egress, because cloud datacenter IP ranges are prone to WAF throttling/blocking by F5 ASM and the brief requires non-datacenter proxy egress.
-- **Rotation Strategy:** `ProxyRotator` parses `PROXY_URLS` (or `PROXY_SECRET_ARN`), starts at a randomized offset on Lambda cold start (so cold invocations don't all hit proxy #0), and rotates round-robin with a thread lock across warm invocations. Both TMview calls and the `api.ipify.org` IP-echo call inside a `/search` request use the **exact same selected proxy** so `egress_ip` accurately reflects the TMview exit IP. There is no fallback to direct egress (`503` if unconfigured).
-- **Evidence (Observed):**
-  - Call 1 `/health`: `{"status": "ok", "egress_ip": "38.154.185.97"}`
-  - Call 2 `/health`: `{"status": "ok", "egress_ip": "198.23.243.226"}`
+## d. Deployment and secrets
 
----
+- Setup: Packaged the Python 3.12 code + `requests` into a Linux x86_64 Lambda zip (`scripts/package_lambda.sh`) and connected it to an AWS HTTP API Gateway with `GET /health` and `GET /search`.
+- Secrets: `.env`, `dist/`, and `build/` are in `.gitignore`, so no proxy credentials are in GitHub. On AWS, `PROXY_URLS` is saved in AWS Secrets Manager (`tmview-proxy-urls`), and the Lambda reads it via `PROXY_SECRET_ARN` using an IAM policy limited to `secretsmanager:GetSecretValue` on that secret only (cached per warm container).
 
-## d. Deployment & Secrets Management
+## e. Limitations and what I would do with more time
 
-- **Cloud Setup:** Deployed on **AWS Lambda (Python 3.12)** behind **AWS API Gateway HTTP API (v2)** (`template.yaml` / `scripts/package_lambda.sh`), exposing only `GET /search` and `GET /health`.
-- **Secrets Safety:** Proxy credentials are never committed (`.gitignore` excludes `.env`; `.env.example` contains only placeholders). In AWS, `PROXY_URLS` is stored in **AWS Secrets Manager** (`PROXY_SECRET_ARN`) and fetched lazily with IAM least-privilege (`secretsmanager:GetSecretValue`) and container-level caching.
-
----
-
-## e. Limitations & Future Improvements
-
-- **Upstream Coupling:** Relies on TMview's internal SPA JSON endpoint and F5 ASM cookie priming; if TMview alters its payload contract or adds a JS/CAPTCHA challenge, the client would require updating.
-- **Latency:** Because live data is fetched per request without caching, each `/search` call incurs one cookie-priming `GET`, a `300 ms` politeness delay, one search `POST`, and one `api.ipify.org` check through the proxy (~1.5–3s).
-- **Datacenter Proxy Resilience & State:** Free datacenter proxies can be rate-limited under heavier load; with more time I would move to sticky residential proxies, store rotation state in DynamoDB/Redis across Lambda instances instead of per-container memory, and add structured CloudWatch alarms for upstream WAF rejection spikes.
+- It depends on TMview's internal endpoint and cookie check, so if TMview changes its API format or adds a captcha later, the scraper would stop working until updated.
+- Because nothing is cached and every `/search` call runs a cookie GET, a 300 ms wait, a search POST, and an `api.ipify.org` check through the proxy, each request takes around 1.5 to 3 seconds.
+- Free datacenter proxies can get rate-limited under heavier traffic, and the round-robin counter resets whenever AWS starts a new Lambda container.
+- With more time, I would use a larger or residential proxy pool so requests are less likely to get blocked, add cleaner error logs for timeouts/blocks in CloudWatch, and finish automating deployment with AWS SAM (`template.yaml`).

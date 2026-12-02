@@ -1,0 +1,79 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Claw Round 1 Take-Home - TMview Live Data Bridge (Lambda + HTTP API Gateway)
+
+Parameters:
+  ProxySecretArn:
+    Type: String
+    Default: ""
+    Description: ARN of AWS Secrets Manager secret containing PROXY_URLS (recommended)
+  ProxyUrls:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Comma-separated proxy URLs (used if ProxySecretArn is empty)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+
+Resources:
+  TmviewHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+
+  TmviewBridgeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: tmview-live-bridge
+      Handler: app.handler.lambda_handler
+      CodeUri: .
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !If
+                - HasSecretArn
+                - !Ref ProxySecretArn
+                - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:tmview-proxy-urls*"
+      Environment:
+        Variables:
+          PROXY_SECRET_ARN: !Ref ProxySecretArn
+          PROXY_URLS: !Ref ProxyUrls
+          TMVIEW_BASE_URL: https://www.tmdn.org/tmview
+          TMVIEW_PAGE_SIZE: "30"
+          IP_ECHO_URL: https://api.ipify.org?format=json
+          REQUEST_TIMEOUT_SEC: "20"
+          REQUEST_DELAY_MS: "300"
+      Events:
+        SearchEndpoint:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TmviewHttpApi
+            Path: /search
+            Method: GET
+        HealthEndpoint:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TmviewHttpApi
+            Path: /health
+            Method: GET
+
+Conditions:
+  HasSecretArn: !Not [!Equals [!Ref ProxySecretArn, ""]]
+
+Outputs:
+  ApiBaseUrl:
+    Description: Live API Gateway base URL
+    Value: !Sub "https://${TmviewHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  SearchUrl:
+    Description: Live /search URL
+    Value: !Sub "https://${TmviewHttpApi}.execute-api.${AWS::Region}.amazonaws.com/search?q=nike&page=1"
+  HealthUrl:
+    Description: Live /health URL
+    Value: !Sub "https://${TmviewHttpApi}.execute-api.${AWS::Region}.amazonaws.com/health"

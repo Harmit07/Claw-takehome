@@ -1,0 +1,19 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Build & deploy artifacts
+dist/
+build/
+.aws-sam/
+samconfig.toml
